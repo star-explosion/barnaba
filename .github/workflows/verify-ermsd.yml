@@ -1,0 +1,162 @@
+name: Compare eRMSD results and memory growth
+on:
+  push:
+    branches: ['verify/ermsd-d39f9a3']
+permissions:
+  contents: read
+env:
+  OMP_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  MPLBACKEND: Agg
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: legacy
+            packages: python=3.10 numpy=1.23.5 scipy=1.10.1 mdtraj=1.9.7 scikit-learn=1.2.2 pytest=7
+          - name: recent
+            packages: python=3.12 numpy=2 scipy mdtraj scikit-learn pytest
+    name: Compare (${{ matrix.name }})
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: srnas/barnaba
+          ref: d39f9a35e5c74d27dba364f46deb8fc5487f9eb8
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify merge and prepare the original checkout
+        run: |
+          set -eu
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = d39f9a35e5c74d27dba364f46deb8fc5487f9eb8
+          test "$(git rev-parse HEAD^1)" = 48ac4a9496c68fc48698f65c5e0d9563761681ec
+          test "$(git rev-parse HEAD^2)" = 11b1b7f716d9ecfa92e81588d7e3160ba2469f56
+          git diff --stat HEAD^1 HEAD
+          git worktree add --detach "$RUNNER_TEMP/before" HEAD^1
+      - uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: check
+          create-args: >-
+            -c conda-forge ${{ matrix.packages }} future pip
+      - name: Run eRMSD tests and exercise weak-reference check against master
+        run: |
+          set -eu
+          python -c "import sys,mdtraj,numpy,scipy; print('ENV',sys.version.split()[0],mdtraj.__version__,numpy.__version__,scipy.__version__)"
+          python -m pytest -q test/test_ermsd.py --tb=short
+          cd "$RUNNER_TEMP/before"
+          cp "$GITHUB_WORKSPACE/test/test_ermsd.py" test/check_lifetime.py
+          code=0
+          python -m pytest -q test/check_lifetime.py::test_ermsd_releases_target_matrices --tb=short > "$RUNNER_TEMP/lifetime.log" 2>&1 || code=$?
+          cat "$RUNNER_TEMP/lifetime.log"
+          test "$code" = 1
+          grep -F 'assert all(previous() is None' "$RUNNER_TEMP/lifetime.log"
+          grep -F '1 failed' "$RUNNER_TEMP/lifetime.log"
+      - name: Compare distances exactly for two trajectories, masks and cutoffs
+        if: always()
+        run: |
+          python -u - <<'PY'
+          import ast,subprocess,sys,platform
+          from pathlib import Path
+          import numpy as np, mdtraj as md
+          import barnaba.functions as f
+          src='barnaba/functions.py'
+          assert Path(f.__file__).resolve()==Path(src).resolve()
+          fn=next(n for n in ast.parse(subprocess.check_output(['git','show','HEAD^1:'+src])).body if isinstance(n,ast.FunctionDef) and n.name=='ermsd_traj')
+          ns=vars(f).copy()
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),'master/functions.py','exec'),ns)
+          funcs=[ns['ermsd_traj'],f.ermsd_traj]
+          total=0
+          for base,name in [('sample1','samples'),('UUCG','UUCG')]:
+              top='test/data/'+base+'.pdb'
+              ref=md.load(top)
+              traj=md.load('test/data/'+name+'.xtc',top=top)
+              n=f.nucleic.Nucleic(traj.topology).indeces_lcs.shape[1]
+              print('INPUT',name,traj.n_frames,n)
+              for cutoff,mask,frames in [(2.4,None,traj),(5.,list(range(0,n,2)),traj[::13]),(1.8,list(range(n-1,-1,-1)),traj[:5]),(2.4,list(range(3)),traj[:1])]:
+                  a,b=[func(ref,frames,cutoff,mask,mask) for func in funcs]
+                  assert a.shape==b.shape==(frames.n_frames,) and a.dtype==b.dtype and np.isfinite(a).all()
+                  np.testing.assert_array_equal(a,b)
+                  total+=len(a)
+              for func in funcs:
+                  try: func(ref,traj[:0])
+                  except ValueError: pass
+                  else: raise AssertionError('empty input accepted')
+                  try: func(ref,traj[:1],residues_ref=[0,1],residues_target=[0,1,2])
+                  except AssertionError as e: assert 'reference' in str(e)
+                  else: raise AssertionError('different lengths accepted')
+          print('CONTROL',total,'distances identical, empty and mismatched inputs rejected')
+          PY
+      - name: Measure fresh-process peak RSS and in-call allocations
+        if: always()
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/measure.py" <<'PY'
+          import gc,resource,sys,time,statistics,tracemalloc,os
+          from pathlib import Path
+          import numpy as np, mdtraj as md
+          import barnaba as bb
+          assert Path(bb.__file__).resolve()==Path('barnaba/__init__.py').resolve()
+          top='test/data/sample1.pdb'
+          frames=md.load('test/data/samples.xtc',top=top)
+          assert frames.n_frames==101
+          ids=[a.index for a in frames.top.atoms if a.residue.index<71]
+          ref=md.load(top).atom_slice(ids)
+          count=int(sys.argv[1])
+          traj=frames.atom_slice(ids)[np.arange(count)%frames.n_frames]
+          del frames
+          n=bb.nucleic.Nucleic(traj.topology).indeces_lcs.shape[1]
+          bb.ermsd_traj(ref,traj[:1])
+          gc.collect()
+          timings=[]
+          for _ in range(3):
+              t=time.perf_counter()
+              distances=bb.ermsd_traj(ref,traj)
+              timings.append(time.perf_counter()-t)
+          rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024
+          gc.collect()
+          tracemalloc.start()
+          check=bb.ermsd_traj(ref,traj)
+          peak=tracemalloc.get_traced_memory()[1]/2**20
+          tracemalloc.stop()
+          np.testing.assert_array_equal(distances,check)
+          p=Path(os.environ['RUNNER_TEMP'])/f'distances-{count}.npy'
+          if sys.argv[2]=='master': np.save(p,distances)
+          else: np.testing.assert_array_equal(distances,np.load(p))
+          print('RESULT',sys.argv[2],count,'frames',n,'residues','peakRSSMiB',round(rss,3),'tracedMiB',round(peak,4),'ms',round(1000*statistics.median(timings),3))
+          PY
+          for count in 1 101 1010; do
+            (cd "$RUNNER_TEMP/before" && PYTHONPATH="$PWD" python "$RUNNER_TEMP/measure.py" "$count" master)
+            PYTHONPATH="$PWD" python "$RUNNER_TEMP/measure.py" "$count" PR
+          done
+      - name: Compare both complete suites for new failures or skips
+        if: always()
+        run: |
+          python -u - <<'PY'
+          import subprocess,sys,os
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          base=Path(os.environ['RUNNER_TEMP'])
+          results=[]
+          for label,d in [('master',base/'before'),('PR',Path.cwd())]:
+              report=base/(label+'.xml')
+              r=subprocess.run([sys.executable,'-m','pytest','-q','--tb=short','test','--junitxml='+str(report)],cwd=d)
+              assert r.returncode in [0,1]
+              cases=ET.parse(report).findall('.//testcase')
+              assert len(cases)>=33 and not any(c.find('error') is not None for c in cases)
+              state={c.get('classname')+'::'+c.get('name'):('fail' if c.find('failure') is not None else 'skip' if c.find('skipped') is not None else 'pass') for c in cases}
+              print('CONTROL',label,len(cases),{v:list(state.values()).count(v) for v in ['pass','fail','skip']})
+              print('CONTROL exceptions',label,[k for k,v in state.items() if v!='pass'])
+              results.append(state)
+          a,b=results
+          assert a.keys() <= b.keys() and len(b)==len(a)+2
+          assert all(v=='pass' or a.get(k)==v for k,v in b.items())
+          assert all(v=='pass' for k,v in b.items() if 'ermsd' in k)
+          PY

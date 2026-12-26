@@ -49,7 +49,7 @@ jobs:
       - name: Run eRMSD tests and exercise weak-reference check against master
         run: |
           set -eu
-          python -c "import sys,mdtraj,numpy,scipy; print('ENV',sys.version.split()[0],mdtraj.__version__,numpy.__version__,scipy.__version__)"
+          python -c "import sys; from importlib.metadata import version; print('ENV', sys.version.split()[0], version('mdtraj'), version('numpy'), version('scipy'))"
           python -m pytest -q test/test_ermsd.py --tb=short
           cd "$RUNNER_TEMP/before"
           cp "$GITHUB_WORKSPACE/test/test_ermsd.py" test/check_lifetime.py

@@ -18,7 +18,7 @@ jobs:
       matrix:
         include:
           - name: legacy
-            packages: python=3.10 numpy=1.23.5 scipy=1.10.1 mdtraj=1.9.7 scikit-learn=1.2.2 pytest=7
+            packages: python=3.10 numpy=1.23.5 scipy=1.10.1 mdtraj=1.9.7 scikit-learn=1.2.2 pytest=7 setuptools=75.8.0
           - name: recent
             packages: python=3.12 numpy=2 scipy mdtraj scikit-learn pytest
     name: Compare (${{ matrix.name }})
